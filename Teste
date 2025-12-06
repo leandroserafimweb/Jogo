@@ -1,0 +1,373 @@
+import math
+import random
+
+from pgzero.game import screen
+from pgzero.loaders import sounds
+from pygame import Rect  # allowed exception
+
+TITLE = "Mini Roguelike — Smooth Grid Movement"
+WIDTH = 640
+HEIGHT = 512
+CELL_SIZE = 64
+ROWS = HEIGHT // CELL_SIZE
+COLS = WIDTH // CELL_SIZE
+FPS = 60
+
+# Game states
+STATE_MENU = "menu"
+STATE_PLAYING = "playing"
+
+# Colors
+WHITE = (255, 255, 255)
+BLACK = (0, 0, 0)
+LIGHT_GRAY = (200, 200, 200)
+DARK_GRAY = (40, 40, 40)
+PLAYER_COLOR = (60, 170, 240)
+ENEMY_COLOR = (220, 80, 80)
+BUTTON_COLOR = (80, 160, 100)
+
+
+def clamp(value, minv, maxv):
+    return max(minv, min(value, maxv))
+
+
+class Button:
+    """Simple clickable button drawn as a rectangle with label."""
+
+    def __init__(self, rect: Rect, label: str):
+        self.rect = rect
+        self.label = label
+
+    def draw(self):
+        screen.draw.filled_rect(self.rect, BUTTON_COLOR)
+        screen.draw.textbox(
+            self.label,
+            self.rect,
+            color=BLACK,
+            fontsize=28,
+            align="center",
+        )
+
+    def is_hover(self, pos):
+        return self.rect.collidepoint(pos)
+
+
+class SpriteAnimation:
+    """Procedural sprite animation: generates simple frames (lists of drawing params).
+    This simulates sprite frames by varying shapes; frames are "images" in the sense of
+    renderable frames that change cyclically."""
+
+    def __init__(self, frame_count=4, size=CELL_SIZE // 2, base_color=(200, 200, 200)):
+        self.frame_count = frame_count
+        self.size = size
+        self.base_color = base_color
+        self.current_index = 0
+        self.timer = 0.0
+        self.frame_duration = 0.15  # seconds per frame
+
+    def update(self, dt):
+        self.timer += dt
+        if self.timer >= self.frame_duration:
+            self.timer -= self.frame_duration
+            self.current_index = (self.current_index + 1) % self.frame_count
+
+    def draw(self, center_x, center_y, facing=0, idle=False):
+        """Draw a procedural frame at center. facing: -1 left, 0 idle, +1 right."""
+        idx = self.current_index
+        # Make small variations per frame to simulate walking/breathing
+        wobble = math.sin(idx * 2.0 + self.timer * 10.0) * (2 if not idle else 1)
+        size_mod = self.size + (idx % 2) * 4
+        # body
+        screen.draw.filled_circle(
+            (center_x, center_y + wobble), size_mod // 2, self.base_color
+        )
+        # eyes depend on facing
+        eye_offset_x = 8 * (1 if facing >= 0 else -1)
+        screen.draw.filled_circle(
+            (center_x + eye_offset_x, center_y - 6), 3, BLACK
+        )
+        screen.draw.filled_circle(
+            (center_x + eye_offset_x + (1 if idx % 2 == 0 else 0), center_y - 6),
+            2,
+            WHITE,
+        )
+        # legs — alternate to simulate stepping
+        step = 6 if (idx % 2 == 0 and not idle) else 2
+        screen.draw.filled_rect(
+            Rect(center_x - 10, center_y + size_mod // 2 + step, 6, 12), DARK_GRAY
+        )
+        screen.draw.filled_rect(
+            Rect(center_x + 4, center_y + size_mod // 2 - step, 6, 12), DARK_GRAY
+        )
+
+
+class Entity:
+    """Base entity which moves from cell to cell with smooth interpolation."""
+
+    def __init__(self, row, col, color):
+        self.row = row
+        self.col = col
+        self.color = color
+        self.x = col * CELL_SIZE + CELL_SIZE // 2
+        self.y = row * CELL_SIZE + CELL_SIZE // 2
+        self.target_x = self.x
+        self.target_y = self.y
+        self.speed = 220.0  # pixels per second
+        self.animation = SpriteAnimation(base_color=color)
+        self.facing = 0  # -1 left, +1 right
+        self.is_moving = False
+
+    def move_to_cell(self, row, col):
+        self.row = clamp(row, 0, ROWS - 1)
+        self.col = clamp(col, 0, COLS - 1)
+        self.target_x = self.col * CELL_SIZE + CELL_SIZE // 2
+        self.target_y = self.row * CELL_SIZE + CELL_SIZE // 2
+        dx = self.target_x - self.x
+        self.facing = -1 if dx < 0 else (1 if dx > 0 else self.facing)
+        self.is_moving = True
+
+    def update(self, dt):
+        # Move smoothly towards target
+        dx = self.target_x - self.x
+        dy = self.target_y - self.y
+        dist = math.hypot(dx, dy)
+        if dist < 1.0:
+            self.x = self.target_x
+            self.y = self.target_y
+            self.is_moving = False
+        else:
+            step = self.speed * dt
+            t = min(1.0, step / dist)
+            self.x += dx * t
+            self.y += dy * t
+            self.is_moving = True
+        self.animation.update(dt)
+
+    def draw(self):
+        self.animation.draw(self.x, self.y, facing=self.facing, idle=not self.is_moving)
+
+
+class Player(Entity):
+    """Player control: accepts keyboard input to request moves."""
+
+    def __init__(self, row, col):
+        super().__init__(row, col, PLAYER_COLOR)
+
+    def request_move(self, drow, dcol):
+        if self.is_moving:
+            return
+        new_row = clamp(self.row + drow, 0, ROWS - 1)
+        new_col = clamp(self.col + dcol, 0, COLS - 1)
+        self.move_to_cell(new_row, new_col)
+
+
+class Enemy(Entity):
+    """Enemy that patrols horizontally (or vertically) within a territory."""
+
+    def __init__(self, row, col, patrol_range=3, horizontal=True, speed=120.0):
+        super().__init__(row, col, ENEMY_COLOR)
+        self.patrol_origin = (row, col)
+        self.patrol_range = patrol_range
+        self.horizontal = horizontal
+        self.direction = 1
+        self.cooldown = 0.0
+        self.speed = speed
+        self.wait_time = 0.6
+
+    def update(self, dt):
+        # If not moving, decide next patrol step after cooldown
+        if not self.is_moving:
+            self.cooldown -= dt
+            if self.cooldown <= 0:
+                # compute next cell in patrol
+                if self.horizontal:
+                    new_col = self.col + self.direction
+                    left_limit = self.patrol_origin[1] - self.patrol_range
+                    right_limit = self.patrol_origin[1] + self.patrol_range
+                    if not (left_limit <= new_col <= right_limit):
+                        self.direction *= -1
+                        new_col = self.col + self.direction
+                    self.move_to_cell(self.row, new_col)
+                else:
+                    new_row = self.row + self.direction
+                    top_limit = self.patrol_origin[0] - self.patrol_range
+                    bottom_limit = self.patrol_origin[0] + self.patrol_range
+                    if not (top_limit <= new_row <= bottom_limit):
+                        self.direction *= -1
+                        new_row = self.row + self.direction
+                    self.move_to_cell(new_row, self.col)
+        super().update(dt)
+
+
+# --- Game data ---
+game_state = STATE_MENU
+music_on = True
+
+# Buttons
+start_button = Button(Rect((WIDTH // 2 - 120, 140), (240, 50)), "Start Game")
+music_button = Button(Rect((WIDTH // 2 - 120, 210), (240, 50)), "Music: On")
+exit_button = Button(Rect((WIDTH // 2 - 120, 280), (240, 50)), "Exit")
+
+# Entities (created on new_game)
+player = None
+enemies = []
+hud_message = ""
+hud_timer = 0.0
+
+
+def new_game():
+    global player, enemies, hud_message, hud_timer
+    player = Player(ROWS // 2, COLS // 2)
+    enemies.clear()
+    # Spawn several enemies with various patrols
+    for i in range(4):
+        r = random.randint(1, ROWS - 2)
+        c = random.randint(1, COLS - 2)
+        horizontal = random.choice([True, False])
+        patrol = random.randint(2, 4)
+        e = Enemy(r, c, patrol_range=patrol, horizontal=horizontal, speed=100 + i * 10)
+        enemies.append(e)
+    hud_message = "Use arrow keys to move. Avoid enemies!"
+    hud_timer = 4.0
+    # start music (if available)
+    try:
+        music.play("background")  # put a background.ogg file into sounds/ to enable
+        music.set_volume(0.6)
+    except Exception:
+        pass
+
+
+# Input handling
+def on_key_down(key):
+    global game_state
+    if game_state != STATE_PLAYING:
+        return
+    if key == keys.LEFT:
+        player.request_move(0, -1)
+    elif key == keys.RIGHT:
+        player.request_move(0, +1)
+    elif key == keys.UP:
+        player.request_move(-1, 0)
+    elif key == keys.DOWN:
+        player.request_move(+1, 0)
+
+
+def on_mouse_down(pos):
+    global game_state, music_on, hud_message, hud_timer
+    if game_state == STATE_MENU:
+        if start_button.is_hover(pos):
+            game_state = STATE_PLAYING
+            new_game()
+        elif music_button.is_hover(pos):
+            music_on = not music_on
+            music_button.label = f"Music: {'On' if music_on else 'Off'}"
+            if music_on:
+                try:
+                    music.unpause()
+                except Exception:
+                    pass
+            else:
+                try:
+                    music.pause()
+                except Exception:
+                    pass
+        elif exit_button.is_hover(pos):
+            quit()
+    elif game_state == STATE_PLAYING:
+        # Click on grid to move player (point-and-click like control)
+        cell_c = int(pos[0] // CELL_SIZE)
+        cell_r = int(pos[1] // CELL_SIZE)
+        player.move_to_cell(cell_r, cell_c)
+        hud_message = "Clicked to move!"
+        hud_timer = 1.5
+
+
+def update(dt):
+    global hud_timer, hud_message, game_state
+    if game_state != STATE_PLAYING:
+        return
+    # Update player and enemies
+    player.update(dt)
+    for e in enemies:
+        e.update(dt)
+    # Simple collision check: if player overlaps an enemy -> reset
+    for e in enemies:
+        if math.hypot(player.x - e.x, player.y - e.y) < CELL_SIZE * 0.6:
+            # player caught
+            try:
+                sounds.hurt.play()
+            except Exception:
+                pass
+            hud_message = "You were caught! Restarting..."
+            hud_timer = 2.0
+            new_game()
+            break
+    if hud_timer > 0:
+        hud_timer -= dt
+        if hud_timer <= 0:
+            hud_message = ""
+
+
+def draw_grid():
+    for r in range(ROWS):
+        for c in range(COLS):
+            rect = Rect(c * CELL_SIZE, r * CELL_SIZE, CELL_SIZE, CELL_SIZE)
+            if (r + c) % 2 == 0:
+                screen.draw.filled_rect(rect, LIGHT_GRAY)
+            else:
+                screen.draw.filled_rect(rect, WHITE)
+            screen.draw.rect(rect, DARK_GRAY)
+
+
+def draw():
+    screen.fill(BLACK)
+    if game_state == STATE_MENU:
+        # Draw title and buttons
+        screen.draw.text(TITLE, (WIDTH // 2 - 220, 40), fontsize=40, color=WHITE)
+        start_button.draw()
+        music_button.draw()
+        exit_button.draw()
+        screen.draw.text(
+            "A small roguelike with smooth cell movement and animated sprites",
+            (40, HEIGHT - 40),
+            fontsize=18,
+            color=WHITE,
+        )
+    elif game_state == STATE_PLAYING:
+        draw_grid()
+        # Draw entities
+        for e in enemies:
+            e.draw()
+        player.draw()
+        # HUD
+        screen.draw.text(
+            f"Position: ({player.row}, {player.col})",
+            (8, 8),
+            fontsize=18,
+            color=WHITE,
+        )
+        if hud_message:
+            screen.draw.textbox(
+                hud_message,
+                Rect(8, HEIGHT - 40, WIDTH - 16, 32),
+                color=BLACK,
+                fontsize=20,
+            )
+
+
+# Try to load/play background music automatically
+def try_init_audio():
+    if not music_on:
+        return
+    try:
+        # If you add a file sounds/background.ogg it will play.
+        music.play("background")
+        music.set_volume(0.6)
+    except Exception:
+        # audio not available or file missing: ignore
+        pass
+
+
+# Initialize
+new_game()
+try_init_audio()
